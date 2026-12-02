@@ -5,7 +5,7 @@ A **GitHub template repository** — the infrastructure-as-code archetype for pr
 When used with the **workshop-platform-eng** provisioning workflow:
 
 1. The platform creates a new repository from this template, named `{app-name}-infra`.
-2. The platform runs `terraform plan` and `terraform apply` against this infrastructure code.
+2. The platform runs `tofu plan` and `tofu apply` against this infrastructure code.
 3. The provisioned infrastructure (Fargate tasks, VPC, ALB, autoscale, etc.) is deployed across `dev`, `staging`, `prod` environments.
 
 ---
@@ -20,7 +20,7 @@ When used with the **workshop-platform-eng** provisioning workflow:
 | **NAT Gateway** | Outbound internet for ECS tasks (ECR, AWS APIs) | 1 (dev/staging) / 1-per-AZ (prod) |
 | **Security Groups** | ALB → App least-privilege ingress | ALB open to internet (dev only) |
 | **Route 53 DNS** | Split-horizon: app FQDN alias record for the ALB | Public zone record (dev) / VPC-private zone (staging, prod) |
-| **VPC Flow Logs** | Traffic diagnostics to CloudWatch | All envs |
+| **VPC Flow Logs** | Traffic diagnostics to CloudWatch | All environments |
 | **Application Load Balancer** | HTTP/HTTPS, health checks | Internet-facing (dev) / Internal (staging, prod) |
 | **ECS Cluster** | Fargate launch type with Container Insights | Container Insights enabled in all envs |
 | **ECS Service** | Desired task count, deployment controller | Rolling (dev) / CodeDeploy B/G (staging, prod) |
@@ -29,7 +29,7 @@ When used with the **workshop-platform-eng** provisioning workflow:
 | **CodeDeploy** | Blue/green traffic shifting | Disabled (dev) / Linear 10% (staging, prod) |
 | **IAM Task Roles** | Least-privilege execution + task roles | Per-environment resource scoping |
 | **CloudWatch Log Groups** | ECS container logs + X-Ray daemon logs | Retention: 30/60/90 days per env |
-| **CloudWatch Alarms** | CPU high, memory high, task count low | All envs |
+| **CloudWatch Alarms** | CPU high, memory high, task count low | All environments |
 | **AWS X-Ray** | Distributed tracing with sampling rule | Sampling: 100% / 10% / 1% per env |
 
 ---
@@ -84,7 +84,7 @@ script lives and why.
 
 ## Module Structure
 
-```text
+``` text
 terraform/
 ├── environments/
 │   ├── dev/           # Development: small task, public ALB, fixed 1 task, 30-day logs
@@ -97,8 +97,11 @@ terraform/
     └── webapp/        # ECS cluster/service, ALB, IAM roles, autoscaling, CodeDeploy
 
 scripts/
-└── verify.sh              # Post-apply control-plane verification (see below)
+└── verify.sh          # Post-apply control-plane verification (see below)
 ```
+
+Each environment's `terraform.tfvars.example` lists the inputs with example
+values. Copy it to `terraform.tfvars` (ignored by Git) for local runs.
 
 State-backend bootstrap is not here — it lives in **workshop-platform-eng** as a
 cross-cutting platform concern. See [Step 1](#step-1--bootstrap-terraform-state-one-time-per-appaccount).
@@ -223,11 +226,11 @@ everywhere — TLS policy, tagging, encryption — are documented once under
 
 ### Identity & Access
 
+- **Authentication**: every request is authenticated at the ALB against a Cognito user pool owned by the environment (see [Authentication](#authentication)); self sign-up is disabled, real users are invited by an administrator, and the only user the template creates has a generated password kept in Secrets Manager outside the task role's reach
 - **Task Execution Role**: `AmazonECSTaskExecutionRolePolicy` + scoped Secrets Manager access for container secret injection
 - **Task Role**: Least-privilege — Secrets Manager read (`secretsmanager:GetSecretValue`) scoped to the `<app_name>-<environment>/*` prefix, X-Ray write (when enabled)
 - **Image pull**: By the task execution role — ECR through `AmazonECSTaskExecutionRolePolicy`; other private registries through `repositoryCredentials` pointing at a Secrets Manager secret the role may read (never in the container environment)
 - **TLS**: TLS 1.3 only in all environments (`ELBSecurityPolicy-TLS13-1-3-2021-06`), enforced by a validation block on the module variable so it cannot be weakened per environment; a valid ACM certificate ARN is required
-- **Authentication**: every request is authenticated at the ALB against a Cognito user pool owned by the environment (see [Authentication](#authentication)); self sign-up is disabled, real users are invited by an administrator, and the only user the template creates has a generated password kept in Secrets Manager outside the task role's reach
 
 ### Compliance
 
@@ -291,10 +294,10 @@ application secrets, it only wires access:
   change.
 - Secrets listed in `secrets_manager_arns` are additionally **injected at task
   launch** as container secrets (never in the task definition plaintext); the
-  execution role is granted exactly those ARNs.
+  execution role is granted exactly those ARNs; for example, in environment dev
+  of app myapp:
 
 ```hcl
-# In the webapp module call (environment dev of app myapp):
 secrets_manager_arns = {
   DB_PASSWORD = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:myapp-dev/db-password-AbCdEf"
   API_KEY     = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:myapp-dev/api-key-XyZwVu"
@@ -381,14 +384,12 @@ Set `main_domain` to the root domain managed in Route 53. The networking module 
    Transparency logs; the private zone hides the addresses, not the name.
 
 ```hcl
-# terraform.tfvars
 main_domain = "example.com"
-# Results in: myapp.dev.example.com (dev), myapp.staging.example.com (staging), myapp.prod.example.com (prod)
 ```
 
-The `tofu apply` blocks until ACM reports the certificate as `ISSUED` (typically under a minute via Route 53 DNS validation). The public hosted zone for `main_domain` must exist in the same AWS account.
+Results in `myapp.dev.example.com`, `myapp.staging.example.com` and `myapp.prod.example.com`.
 
----
+The `tofu apply` blocks until ACM reports the certificate as `ISSUED` (typically under a minute via Route 53 DNS validation). The public hosted zone for `main_domain` must exist in the same AWS account.
 
 ### Authentication
 
@@ -488,6 +489,7 @@ The following tools must be installed and on `$PATH`:
 | [`tofu`](https://opentofu.org/docs/intro/install/) | OpenTofu — plan, apply, destroy |
 | [`checkov`](https://www.checkov.io/2.Basics/Installing%20Checkov.html) | Infrastructure policy enforcement |
 | [`jq`](https://jqlang.github.io/jq/) | JSON processing in `scripts/verify.sh` |
+| [`curl`](https://curl.se/) | End-to-end probe in `scripts/verify.sh` |
 
 **AWS access**: credentials must be active before running any `aws` or `tofu`
 command. Login and/or verify your session
@@ -495,11 +497,8 @@ before proceeding:
 
 ```bash
 aws login
-# and/or
 aws sts get-caller-identity
 ```
-
----
 
 ### Step 1 — Bootstrap Terraform state (one-time per app/account)
 
