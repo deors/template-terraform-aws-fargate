@@ -1,6 +1,10 @@
 locals {
   environment = "dev"
 
+  # Port of the TLS proxy sidecar: the ALB target and the only port the app
+  # security group admits from the ALB
+  tls_proxy_port = 8443
+
   common_tags = {
     application = var.app_name
     environment = local.environment
@@ -46,7 +50,7 @@ module "networking" {
 
   flow_log_retention_days = 30
 
-  app_port = var.container_port
+  app_port = local.tls_proxy_port
 
   # ACM certificate: issued for <app_name>.dev.<main_domain> via DNS validation
   main_domain = var.main_domain
@@ -84,6 +88,7 @@ module "webapp" {
   registry_credentials_secret_arn  = var.registry_credentials_secret_arn
   registry_credentials_kms_key_arn = var.registry_credentials_kms_key_arn
   container_port                   = var.container_port
+  tls_proxy_port                   = local.tls_proxy_port
 
   # Dev: smallest Fargate size — fast iteration, low cost
   task_cpu    = 256

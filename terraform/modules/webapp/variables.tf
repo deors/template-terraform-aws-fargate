@@ -64,6 +64,12 @@ variable "container_port" {
   default     = 8080
 }
 
+variable "tls_proxy_port" {
+  description = "TCP port the TLS proxy sidecar serves HTTPS on: the ALB's target port. Must match the networking module's app_port."
+  type        = number
+  default     = 8443
+}
+
 # ── Task sizing ────────────────────────────────────────────────────────────
 
 variable "task_cpu" {
