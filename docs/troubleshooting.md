@@ -67,13 +67,8 @@ Intended. `prod` is scanned against `.checkov.yaml`; `dev` and `staging` use
 | `CKV2_AWS_19` | EIP attached to EC2 — false positive: the EIP is attached to the NAT gateway |
 
 Both configs skip a further set in every environment (ALB access logs, WAF,
-KMS CMKs, image-tag pinning, non-root containers, ALB→container HTTP, ALB
-deletion protection); each
-entry carries its rationale inline in the file. The ALB→container one
-(`CKV_AWS_378`) has a fuller write-up in
-[Encrypting the ALB → Fargate hop](docs/ALB-BACKEND-TLS.md), which records why
-TLS terminates at the ALB and what it would take to change that.
-`CKV_AWS_103` and
+KMS CMKs, image-tag pinning, non-root containers, ALB deletion protection);
+each entry carries its rationale inline in the file. `CKV_AWS_103` and
 `CKV2_AWS_74` are deliberately **not** skipped anywhere — every environment
 uses `ELBSecurityPolicy-TLS13-1-3-2021-06`, enforced by a validation block on
 the webapp module's `ssl_policy` variable, so both pass natively.

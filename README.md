@@ -18,13 +18,13 @@ When used with the **workshop-platform-eng** provisioning workflow:
 | **VPC** | Isolated per-environment CIDR blocks | 10.10/20/30.0.0/16 per env |
 | **Subnets** | Private (ECS) + Public (NAT, dev ALB) | 2 AZs per env |
 | **NAT Gateway** | Outbound internet for ECS tasks (ECR, AWS APIs) | 1 (dev/staging) / 1-per-AZ (prod) |
-| **Security Groups** | ALB → App least-privilege ingress | ALB open to internet (dev only) |
+| **Security Groups** | ALB → TLS proxy only; the app port is closed to the ALB | ALB open to internet (dev only) |
 | **Route 53 DNS** | Split-horizon: app FQDN alias record for the ALB | Public zone record (dev) / VPC-private zone (staging, prod) |
 | **VPC Flow Logs** | Traffic diagnostics to CloudWatch | All environments |
-| **Application Load Balancer** | HTTP/HTTPS, health checks | Internet-facing (dev) / Internal (staging, prod) |
+| **Application Load Balancer** | HTTP/HTTPS, HTTPS to the tasks, health checks | Internet-facing (dev) / Internal (staging, prod) |
 | **ECS Cluster** | Fargate launch type with Container Insights | Container Insights enabled in all envs |
 | **ECS Service** | Desired task count, deployment controller | Rolling (dev) / CodeDeploy B/G (staging, prod) |
-| **Task Definition** | CPU/memory, container image, X-Ray sidecar | CPU/mem sized per environment |
+| **Task Definition** | CPU/memory, container image, TLS proxy and X-Ray sidecars | CPU/mem sized per environment |
 | **Auto Scaling** | CPU + memory target-tracking policies | Disabled (dev) / 1–3 (staging) / 3–10 (prod) |
 | **CodeDeploy** | Blue/green traffic shifting | Disabled (dev) / Linear 10% (staging, prod) |
 | **IAM Task Roles** | Least-privilege execution + task roles | Per-environment resource scoping |
@@ -152,12 +152,13 @@ run.
 ### What it checks
 
 Grouped assertions: ECS cluster (status, Container Insights), ECS service
-(status, running/desired counts, launch type), task definition (CPU, memory,
-network mode, roles), ALB (state, scheme, type) and its HTTPS listener's TLS
+(status, running/desired counts, launch type, load-balanced container),
+task definition (CPU, memory, network mode, roles, app container first, TLS
+proxy present), ALB (state, scheme, type) and its HTTPS listener's TLS
 policy against the TLS 1.3-only allow-list, authentication (the
 `authenticate-cognito` action on the HTTPS listener, self sign-up disabled,
 the environment's test user confirmed and its credentials secret present),
-target health on the group the listeners forward to, autoscaling
+protocol, port and target health on the group the listeners forward to, autoscaling
 (staging/prod), CloudWatch logs including per-environment retention
 (30/60/90 days), CloudWatch alarms (CPU, memory, task count — existence, not
 state, since fresh deployments sit in `INSUFFICIENT_DATA`), X-Ray (sampling
@@ -235,6 +236,7 @@ everywhere — TLS policy, tagging, encryption — are documented once under
 ### Compliance
 
 - **Checkov**: Infrastructure security policy enforcement with environment-specific baselines (prod strict, dev/staging relaxed)
+- **Encryption**: TLS in transit on both hops — client to ALB (TLS 1.3), and ALB to the task, where a TLS proxy sidecar terminates HTTPS with a self-signed certificate generated at task start and forwards to the app over `localhost`. The ALB does not validate target certificates, so the inner hop provides confidentiality, not target authentication, and its TLS version is negotiated by the ALB rather than set by `ssl_policy`
 - **Logging**: ECS container logs → CloudWatch; VPC flow logs → CloudWatch
 - **X-Ray**: End-to-end distributed tracing with environment-appropriate sampling rates
 
@@ -247,9 +249,12 @@ everywhere — TLS policy, tagging, encryption — are documented once under
 The template is built around the archetype's container contract: **port
 8080, health endpoint `/health`**. `health_check_path` defaults to `/health`
 and is what the load balancer health checks poll. `container_port` defaults
-to `8080` and drives the task definition's port mapping, both target groups,
-and the app security group's ingress rule — the only path traffic can reach
-the container on, fixed at provision time.
+to `8080` and drives the task definition's port mapping and the upstream of
+the TLS proxy sidecar. The app keeps serving plain HTTP: the load balancer
+reaches the task only through the proxy (HTTPS on port 8443), which forwards
+to `container_port` over `localhost`; the app security group admits nothing
+else from the ALB, so the app port is never exposed outside the task. The
+proxy takes 64 CPU units and 128 MiB of the task size.
 
 Do not set `PORT` directly in `app_settings` — `container_port` is the
 single source of truth and the template injects `PORT` from it.

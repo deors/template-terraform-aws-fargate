@@ -27,7 +27,6 @@ skip-check:
   - CKV_AWS_249   # ECS task runs as non-root: enforced in the container image, not the task definition
 
   # ── ALB-to-container HTTP – TLS terminates at the ALB ─────────────────────
-  - CKV_AWS_378   # ALB target group uses HTTP: traffic between ALB and ECS containers is internal VPC HTTP; TLS terminates at the ALB listener
 
   # ── ALB deletion protection – deliberately off in all environments ─────────
   - CKV_AWS_150   # ALB deletion protection: everything around the ALB is deletable and the ALB is recreated by a single apply; protecting it alone only breaks teardown

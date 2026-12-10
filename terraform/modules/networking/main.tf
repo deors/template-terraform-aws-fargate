@@ -169,7 +169,7 @@ resource "aws_route_table_association" "private" {
 # Security Groups
 # ──────────────────────────────────────────────────────────────────────────────
 
-# ALB security group: HTTPS inbound from internet (or VPC for internal ALB), app port outbound to app SG
+# ALB security group: HTTPS inbound from internet (or VPC for internal ALB), HTTPS to the tasks' TLS proxy
 resource "aws_security_group" "alb" {
   # checkov:skip=CKV_AWS_260: ALB must accept HTTPS from the internet in dev (public endpoint). Staging/prod use internal ALB with no public inbound.
   # checkov:skip=CKV2_AWS_5: SG is associated with the ALB resource created in the webapp module.
@@ -194,7 +194,7 @@ resource "aws_security_group" "alb" {
   }
 
   egress {
-    description = "Allow outbound to app containers on the app port"
+    description = "HTTPS to the tasks' TLS proxy"
     from_port   = var.app_port
     to_port     = var.app_port
     protocol    = "tcp"
@@ -224,7 +224,7 @@ resource "aws_security_group" "app" {
   vpc_id      = aws_vpc.this.id
 
   ingress {
-    description     = "Inbound from ALB on app port only"
+    description     = "HTTPS from the ALB to the TLS proxy only"
     from_port       = var.app_port
     to_port         = var.app_port
     protocol        = "tcp"

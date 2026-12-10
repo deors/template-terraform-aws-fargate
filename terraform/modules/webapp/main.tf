@@ -52,6 +52,10 @@ locals {
 data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
 
+data "aws_vpc" "this" {
+  id = var.vpc_id
+}
+
 # ──────────────────────────────────────────────────────────────────────────────
 # IAM – Task Execution Role
 # Used by ECS to pull images from ECR and write logs to CloudWatch.
@@ -231,12 +235,73 @@ locals {
     }
   }] : []
 
+  # TLS proxy sidecar — the ALB's only target. Terminates the backend hop with
+  # a self-signed certificate Traefik generates at startup (the ALB does not
+  # validate target certificates) and forwards to the app over localhost.
+  # Forwarded headers are trusted from the VPC only, and header names that
+  # alias another (e.g. X_Amzn_Oidc_Data) are dropped so they cannot spoof the
+  # ALB's identity headers.
+  tls_proxy_name   = "tls-proxy"
+  tls_proxy_cpu    = 64
+  tls_proxy_memory = 128
+  tls_proxy_routes = {
+    http = {
+      routers = {
+        app = {
+          entryPoints = ["https"]
+          rule        = "PathPrefix(`/`)"
+          tls         = {}
+          service     = "app"
+        }
+      }
+      services = {
+        app = {
+          loadBalancer = { servers = [{ url = "http://127.0.0.1:${var.container_port}" }] }
+        }
+      }
+    }
+  }
+
+  tls_proxy_container = [{
+    name       = local.tls_proxy_name
+    image      = "public.ecr.aws/docker/library/traefik:latest"
+    essential  = true
+    cpu        = local.tls_proxy_cpu
+    memory     = local.tls_proxy_memory
+    entryPoint = ["/bin/sh", "-c"]
+    command = [join(" ", [
+      "printf '%s' \"$TRAEFIK_ROUTES\" > /tmp/routes.yml &&",
+      "exec traefik",
+      "--global.checkNewVersion=false",
+      "--global.sendAnonymousUsage=false",
+      "--log.level=WARN",
+      "--entryPoints.https.address=:${var.tls_proxy_port}",
+      "--entryPoints.https.forwardedHeaders.trustedIPs=${data.aws_vpc.this.cidr_block}",
+      "--entryPoints.https.http.aliasHeadersStrategy=delete",
+      "--providers.file.filename=/tmp/routes.yml",
+    ])]
+    portMappings = [{
+      containerPort = var.tls_proxy_port
+      protocol      = "tcp"
+    }]
+    environment = [{ name = "TRAEFIK_ROUTES", value = jsonencode(local.tls_proxy_routes) }]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = var.log_group_name
+        "awslogs-region"        = data.aws_region.current.name
+        "awslogs-stream-prefix" = local.tls_proxy_name
+      }
+    }
+  }]
+
+  # The app container stays first: the deploy pipeline swaps its image by position.
   app_container = [merge({
     name      = var.name
     image     = var.container_image
     essential = true
-    cpu       = var.task_cpu - (var.enable_xray ? 32 : 0)
-    memory    = var.task_memory - (var.enable_xray ? 64 : 0)
+    cpu       = var.task_cpu - local.tls_proxy_cpu - (var.enable_xray ? 32 : 0)
+    memory    = var.task_memory - local.tls_proxy_memory - (var.enable_xray ? 64 : 0)
     portMappings = [{
       containerPort = var.container_port
       protocol      = "tcp"
@@ -270,9 +335,16 @@ resource "aws_ecs_task_definition" "this" {
   execution_role_arn       = aws_iam_role.task_execution.arn
   task_role_arn            = aws_iam_role.task.arn
 
-  container_definitions = jsonencode(concat(local.app_container, local.xray_container))
+  container_definitions = jsonencode(concat(local.app_container, local.tls_proxy_container, local.xray_container))
 
   tags = local.base_tags
+
+  lifecycle {
+    precondition {
+      condition     = var.tls_proxy_port != var.container_port
+      error_message = "tls_proxy_port must differ from container_port: the TLS proxy and the app share the task's network namespace."
+    }
+  }
 }
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -293,19 +365,19 @@ resource "aws_lb" "this" {
   tags = local.base_tags
 }
 
+# Target groups point at the TLS proxy sidecar: the ALB re-encrypts to HTTPS.
 # Blue target group (primary; always created)
 resource "aws_lb_target_group" "blue" {
-  # checkov:skip=CKV_AWS_378: ALB→container traffic uses HTTP inside the VPC; TLS terminates at the ALB (end-to-end encryption from client to ALB).
   name_prefix = "tgb-"
-  port        = var.container_port
-  protocol    = "HTTP"
+  port        = var.tls_proxy_port
+  protocol    = "HTTPS"
   vpc_id      = var.vpc_id
   target_type = "ip"
 
   health_check {
     enabled             = true
     path                = var.health_check_path
-    protocol            = "HTTP"
+    protocol            = "HTTPS"
     interval            = 30
     timeout             = 5
     healthy_threshold   = 2
@@ -318,19 +390,18 @@ resource "aws_lb_target_group" "blue" {
 
 # Green target group (CodeDeploy blue/green only)
 resource "aws_lb_target_group" "green" {
-  # checkov:skip=CKV_AWS_378: ALB→container traffic uses HTTP inside the VPC; TLS terminates at the ALB (end-to-end encryption from client to ALB).
   count = local.create_green_tg ? 1 : 0
 
   name_prefix = "tgg-"
-  port        = var.container_port
-  protocol    = "HTTP"
+  port        = var.tls_proxy_port
+  protocol    = "HTTPS"
   vpc_id      = var.vpc_id
   target_type = "ip"
 
   health_check {
     enabled             = true
     path                = var.health_check_path
-    protocol            = "HTTP"
+    protocol            = "HTTPS"
     interval            = 30
     timeout             = 5
     healthy_threshold   = 2
@@ -578,8 +649,8 @@ resource "aws_ecs_service" "this" {
 
   load_balancer {
     target_group_arn = aws_lb_target_group.blue.arn
-    container_name   = var.name
-    container_port   = var.container_port
+    container_name   = local.tls_proxy_name
+    container_port   = var.tls_proxy_port
   }
 
   health_check_grace_period_seconds = var.health_check_grace_period_seconds

@@ -61,9 +61,9 @@ variable "flow_log_retention_days" {
 }
 
 variable "app_port" {
-  description = "TCP port the application container listens on (used to configure the app security group)"
+  description = "TCP port the ALB reaches the tasks on: the TLS proxy sidecar's port, the only one the app security group admits from the ALB"
   type        = number
-  default     = 8080
+  default     = 8443
 }
 
 variable "alb_egress_https" {

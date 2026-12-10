@@ -175,6 +175,11 @@ SERVICE="${PREFIX}"
 ALB_NAME="alb-${PREFIX}"
 LOG_GROUP="/ecs/${PREFIX}"
 
+# Backend TLS: the ALB targets this sidecar over HTTPS, never the app directly.
+# MUST match tls_proxy_name / tls_proxy_port in terraform.
+TLS_PROXY_CONTAINER="tls-proxy"
+TLS_PROXY_PORT=8443
+
 # ── Per-environment expectations ──────────────────────────────────────────────
 case "$ENVIRONMENT" in
   dev)
@@ -270,6 +275,9 @@ if [[ "$SVC_STATUS" == "ACTIVE" ]]; then
   assert_ge "Desired tasks" "$DESIRED" "$EXPECTED_DESIRED"
   LAUNCH_TYPE=$(echo "$SVC_JSON" | jq -r '.launchType // "missing"')
   assert_eq "Launch type" "$LAUNCH_TYPE" "FARGATE"
+  assert_eq "Load-balanced container" \
+    "$(echo "$SVC_JSON" | jq -r '.loadBalancers[0] | if . == null then "missing" else "\(.containerName):\(.containerPort)" end')" \
+    "${TLS_PROXY_CONTAINER}:${TLS_PROXY_PORT}"
 fi
 echo "::endgroup::"
 
@@ -294,6 +302,11 @@ if [[ "$SVC_STATUS" == "ACTIVE" && "$TASK_DEF_ARN" != "missing" ]]; then
   assert_not_empty "Task role ARN" "$TASK_ROLE"
   EXEC_ROLE=$(echo "$TASK_JSON" | jq -r '.executionRoleArn // ""')
   assert_not_empty "Execution role ARN" "$EXEC_ROLE"
+  # The deploy pipeline replaces the first container's image: it must be the app.
+  assert_eq "First container" "$(echo "$TASK_JSON" | jq -r '.containerDefinitions[0].name // "missing"')" "$APP_NAME"
+  assert_eq "TLS proxy container" \
+    "$(echo "$TASK_JSON" | jq -r --arg n "$TLS_PROXY_CONTAINER" '[.containerDefinitions[]? | select(.name == $n)][0] | if . == null then "missing" else "essential=\(.essential) port=\(.portMappings[0].containerPort)" end')" \
+    "essential=true port=${TLS_PROXY_PORT}"
 fi
 echo "::endgroup::"
 
@@ -377,6 +390,9 @@ if [[ -n "$ALB_ARN" && "$ALB_ARN" != "null" ]]; then
     TG_ARN=$(echo "$TG_ARN" | jq -r '. // ""')
   fi
   if [[ -n "$TG_ARN" && "$TG_ARN" != "null" ]]; then
+    TG_JSON=$(aws elbv2 describe-target-groups --region "$AWS_REGION" --target-group-arns "$TG_ARN" --query 'TargetGroups[0]' --output json 2>/dev/null || echo '{}')
+    assert_eq "Target group protocol" "$(echo "$TG_JSON" | jq -r '"\(.Protocol // "missing"):\(.Port // "missing")"')" "HTTPS:${TLS_PROXY_PORT}"
+    assert_eq "Target group health check protocol" "$(echo "$TG_JSON" | jq -r '.HealthCheckProtocol // "missing"')" "HTTPS"
     # Target registration can lag service stability; bounded retry, then
     # assert on the final value.
     HEALTHY=0
@@ -519,6 +535,19 @@ if [[ "${VPC_COUNT:-0}" -eq 1 ]] 2>/dev/null; then
     --filter "Name=resource-id,Values=$(echo "$VPC_JSON" | jq -r '.VpcId // ""')" \
     --query 'FlowLogs | length(@)' --output text 2>/dev/null || echo 0)
   assert_ge "VPC flow logs" "${FLOW_LOG_COUNT:-0}" 1
+  # Only the TLS proxy port, only from the ALB: the app's own port stays closed.
+  SG_JSON=$(aws ec2 describe-security-groups --region "$AWS_REGION" \
+    --filters "Name=vpc-id,Values=$(echo "$VPC_JSON" | jq -r '.VpcId // ""')" \
+              "Name=group-name,Values=app-sg-${PREFIX},alb-sg-${PREFIX}" \
+    --query 'SecurityGroups' --output json 2>/dev/null || echo '[]')
+  ALB_SG_ID=$(echo "$SG_JSON" | jq -r --arg n "alb-sg-${PREFIX}" '[.[] | select(.GroupName == $n)][0].GroupId // "missing"')
+  assert_eq "App security group ingress" \
+    "$(echo "$SG_JSON" | jq -r --arg n "app-sg-${PREFIX}" --arg alb "$ALB_SG_ID" '
+      [.[] | select(.GroupName == $n)][0] | if . == null then "missing" else
+        [.IpPermissions[] | "\(.IpProtocol) \(.FromPort)-\(.ToPort) from " +
+          (if ([.UserIdGroupPairs[].GroupId] == [$alb]) and (.IpRanges == []) and (.Ipv6Ranges == []) then "ALB" else "other" end)]
+        | sort | join(", ") end')" \
+    "tcp ${TLS_PROXY_PORT}-${TLS_PROXY_PORT} from ALB"
 else
   # Downstream VPC assertions are deliberately skipped: with no unambiguous VPC
   # they would either repeat this failure or test the wrong resource.
