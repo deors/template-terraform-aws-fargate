@@ -194,7 +194,7 @@ resource "aws_security_group" "alb" {
   }
 
   egress {
-    description = "HTTPS to the tasks' TLS proxy"
+    description = "HTTPS to the TLS proxy of the tasks"
     from_port   = var.app_port
     to_port     = var.app_port
     protocol    = "tcp"
