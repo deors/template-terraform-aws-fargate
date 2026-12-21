@@ -97,7 +97,8 @@ terraform/
     └── webapp/        # ECS cluster/service, ALB, IAM roles, autoscaling, CodeDeploy
 
 scripts/
-└── verify.sh          # Post-apply control-plane verification (see below)
+├── manage-app-access.sh  # Invite, remove and list the people who may sign in, per environment
+└── verify.sh             # Post-apply control-plane verification (see below)
 ```
 
 Each environment's `terraform.tfvars.example` lists the inputs with example
@@ -438,13 +439,19 @@ Cognito token.
 
 **Real users (invited by an administrator).** Created with an email address;
 Cognito emails a temporary password and forces a change at first sign-in.
-Nothing about them touches Terraform:
+People sign in with their email. Nothing about them touches Terraform; the
+`scripts/manage-app-access.sh` helper invites, removes and lists them:
 
 ```bash
-aws cognito-idp admin-create-user --user-pool-id <pool_id> --username <user> \
-  --user-attributes Name=email,Value=<email> Name=email_verified,Value=true \
-  --desired-delivery-mediums EMAIL
+AWS_REGION=<region> scripts/manage-app-access.sh <app_name> <env> add    <email>
+AWS_REGION=<region> scripts/manage-app-access.sh <app_name> <env> remove <email>
+AWS_REGION=<region> scripts/manage-app-access.sh <app_name> <env> list
 ```
+
+`add` and `remove` are idempotent, `list` marks the test user, and the test
+user is never removed by the helper. The caller needs
+`cognito-idp:ListUserPools`, `ListUsers`, `AdminCreateUser` and
+`AdminDeleteUser` on the pool.
 
 Cognito's default email sender is capped at fifty messages a day, enough for a
 workshop; a production pool would be pointed at Amazon SES.
